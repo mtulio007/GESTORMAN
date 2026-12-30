@@ -1454,7 +1454,7 @@ class GestorMan(tk.Tk):
 
         top = tk.Frame(body, bg="#edf2f7")
         top.pack(fill="x", pady=(0, 10))
-        tk.Label(top, text="A data-limite é calculada pela cobertura do saldo (saldo ÷ média de consumo). O lead time padrão é 20 dias e pode ser alterado.",
+        tk.Label(top, text="A média é calculada pelas saídas (total de itens ÷ dias com saída). Lead time padrão: 15 dias.",
                  bg="#edf2f7", fg="#526b82", font=("Segoe UI", 8)).pack(side="left")
         self.pedidos_search = tk.StringVar()
         self.pedidos_search.trace_add("write", self._load_acompanhamento_pedidos)
@@ -1495,7 +1495,7 @@ class GestorMan(tk.Tk):
         self._load_acompanhamento_pedidos()
 
     def _resolver_lead_time_pedido(self, codigo, descricao):
-        """Busca o lead time do almoxarifado por código e descrição; usa 20 dias como padrão."""
+        """Busca o lead time do almoxarifado por código e descrição; usa 15 dias como padrão."""
         codigo = (codigo or "").strip()
         descricao = (descricao or "").strip()
         with sqlite3.connect(self.database_path) as connection:
@@ -1505,22 +1505,25 @@ class GestorMan(tk.Tk):
                     (codigo, descricao),
                 ).fetchone()
                 if row and row[0] not in (None, ""):
-                    return float(str(row[0]).replace(",", "."))
+                    lead = float(str(row[0]).replace(",", "."))
+                    return 15.0 if lead == 20.0 else lead
             if codigo:
                 row = connection.execute(
                     "SELECT lead_time FROM almoxarifado WHERE codigo = ? LIMIT 1",
                     (codigo,),
                 ).fetchone()
                 if row and row[0] not in (None, ""):
-                    return float(str(row[0]).replace(",", "."))
+                    lead = float(str(row[0]).replace(",", "."))
+                    return 15.0 if lead == 20.0 else lead
             if descricao:
                 row = connection.execute(
                     "SELECT lead_time FROM almoxarifado WHERE descricao = ? LIMIT 1",
                     (descricao,),
                 ).fetchone()
                 if row and row[0] not in (None, ""):
-                    return float(str(row[0]).replace(",", "."))
-        return 20.0
+                    lead = float(str(row[0]).replace(",", "."))
+                    return 15.0 if lead == 20.0 else lead
+        return 15.0
 
     def _load_acompanhamento_pedidos(self, *_args):
         if not hasattr(self, "pedidos_grid"):
@@ -1531,10 +1534,21 @@ class GestorMan(tk.Tk):
         query = """
             WITH recebimentos AS (SELECT codigo, MAX(descricao) descricao, COALESCE(SUM(CAST(REPLACE(REPLACE(TRIM(qtd), '.', ''), ',', '.') AS REAL)), 0) entradas FROM recebimento_almoxarifado GROUP BY codigo),
             saidas AS (SELECT codigo, MAX(descricao) descricao, COALESCE(SUM(CAST(REPLACE(REPLACE(TRIM(qtd), '.', ''), ',', '.') AS REAL)), 0) saidas FROM saida_almoxarifado GROUP BY codigo),
+            medias AS (
+                SELECT codigo,
+                       COALESCE(SUM(CAST(REPLACE(REPLACE(TRIM(qtd), '.', ''), ',', '.') AS REAL)), 0)
+                       / NULLIF(COUNT(DISTINCT NULLIF(TRIM(data), '')), 0) media
+                FROM saida_almoxarifado
+                GROUP BY codigo
+            ),
             codigos AS (SELECT codigo FROM recebimentos UNION SELECT codigo FROM saidas)
             SELECT c.codigo, COALESCE(r.descricao, s.descricao, ''), COALESCE(r.entradas, 0)-COALESCE(s.saidas, 0),
-                   p.lead_time, p.media_consumo, p.ponto_pedido, p.ressuprimento, COALESCE(p.status, 'NORMAL')
+                   p.lead_time,
+                   CASE WHEN p.media_consumo IS NULL OR CAST(REPLACE(CAST(p.media_consumo AS TEXT), ',', '.') AS REAL) <= 0
+                        THEN m.media ELSE CAST(REPLACE(CAST(p.media_consumo AS TEXT), ',', '.') AS REAL) END,
+                   p.ponto_pedido, p.ressuprimento, COALESCE(p.status, 'NORMAL')
             FROM codigos c LEFT JOIN recebimentos r ON r.codigo=c.codigo LEFT JOIN saidas s ON s.codigo=c.codigo
+            LEFT JOIN medias m ON m.codigo=c.codigo
             LEFT JOIN acompanhamento_pedidos p ON p.codigo=c.codigo
         """
         params = ()
@@ -1553,8 +1567,26 @@ class GestorMan(tk.Tk):
                     lead = float(str(lead).replace(",", "."))
                 except (TypeError, ValueError):
                     lead = self._resolver_lead_time_pedido(codigo, descricao)
+            if lead == 20.0:
+                lead = 15.0
+            try:
+                media = float(str(media).replace(",", "."))
+            except (TypeError, ValueError):
+                media = 0.0
             minimo, maximo, seguranca = saldo * .30, saldo * 1.10, saldo * .50
             ponto, ressuprimento = self._calcular_datas_pedido(saldo, media, lead)
+            with sqlite3.connect(self.database_path) as connection:
+                connection.execute(
+                    "INSERT INTO acompanhamento_pedidos (codigo, lead_time, media_consumo, ponto_pedido, ressuprimento, status) "
+                    "VALUES (?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(codigo) DO UPDATE SET "
+                    "lead_time=excluded.lead_time, "
+                    "media_consumo=CASE WHEN acompanhamento_pedidos.media_consumo IS NULL "
+                    "OR CAST(REPLACE(CAST(acompanhamento_pedidos.media_consumo AS TEXT), ',', '.') AS REAL) <= 0 "
+                    "THEN excluded.media_consumo ELSE acompanhamento_pedidos.media_consumo END, "
+                    "ponto_pedido=excluded.ponto_pedido, ressuprimento=excluded.ressuprimento",
+                    (codigo, lead, media, ponto, ressuprimento, status),
+                )
             values = (codigo, descricao, self._pedido_formatar(saldo), self._pedido_formatar(lead), self._pedido_formatar(media), self._pedido_formatar(minimo), self._pedido_formatar(maximo), self._pedido_formatar(seguranca), ponto or "-", ressuprimento or "-", status)
             self.pedidos_grid.insert("", "end", iid=codigo, values=values, tags=(status,))
         self._ajustar_colunas_pedidos()
@@ -1580,7 +1612,7 @@ class GestorMan(tk.Tk):
             return "", ""
         dias_cobertura = max(0, float(saldo or 0) / media)
         data_ressuprimento = datetime.now() + timedelta(days=dias_cobertura)
-        ponto_pedido = data_ressuprimento - timedelta(days=max(0, float(lead_time or 20)))
+        ponto_pedido = data_ressuprimento - timedelta(days=max(0, float(lead_time or 15)))
         return ponto_pedido.strftime("%d/%m/%Y"), data_ressuprimento.strftime("%d/%m/%Y")
 
     def _block_pedidos_column_resize(self, event):
@@ -1613,11 +1645,13 @@ class GestorMan(tk.Tk):
         editor.destroy()
         with sqlite3.connect(self.database_path) as connection:
             row = connection.execute("SELECT lead_time, media_consumo FROM acompanhamento_pedidos WHERE codigo = ?", (codigo,)).fetchone()
-            lead, media = row or (20, 0)
-            lead = 20 if lead is None else float(lead)
+            lead, media = row or (15, 0)
+            lead = 15 if lead is None else float(lead)
+            if lead == 20.0:
+                lead = 15.0
             media = 0 if media is None else float(media)
             if campo == "lead_time":
-                lead = valor or 20
+                lead = valor or 15
             else:
                 media = valor
             saldo = self._pedido_numero(self.pedidos_grid.item(codigo, "values")[2])
@@ -1635,8 +1669,9 @@ class GestorMan(tk.Tk):
         self.pedido_item_var.set(f"{values[0]} — {values[1]}")
         with sqlite3.connect(self.database_path) as connection:
             row = connection.execute("SELECT lead_time, media_consumo FROM acompanhamento_pedidos WHERE codigo = ?", (codigo,)).fetchone()
-        lead, media = row or (20, "")
-        lead = 20 if lead is None else lead
+        lead, media = row or (15, "")
+        lead = 15 if lead is None else lead
+        lead = 15.0 if float(str(lead).replace(",", ".")) == 20.0 else float(str(lead).replace(",", "."))
         saldo = self._pedido_numero(values[2])
         ponto, ressuprimento = self._calcular_datas_pedido(saldo, media, lead)
         self.pedido_vars["lead_time"].set(str(lead).replace(".", ","))
@@ -1650,7 +1685,7 @@ class GestorMan(tk.Tk):
             messagebox.showinfo("Pedidos", "Selecione um item para informar os parâmetros.")
             return
         codigo = selected[0]
-        lead = self._pedido_numero(self.pedido_vars["lead_time"].get()) or 20
+        lead = self._pedido_numero(self.pedido_vars["lead_time"].get()) or 15
         media = self._pedido_numero(self.pedido_vars["media_consumo"].get())
         saldo = self._pedido_numero(self.pedidos_grid.item(codigo, "values")[2])
         ponto, ressuprimento = self._calcular_datas_pedido(saldo, media, lead)
